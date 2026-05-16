@@ -36,6 +36,7 @@
  * @brief Support for finding, inspecting and opening UVC devices
  */
 
+#include <time.h>
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
 
@@ -1042,6 +1043,84 @@ uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
   return ret;
 }
 
+/** @brief Release the VideoControl interface back to the kernel mid-stream.
+ * @ingroup device
+ *
+ * After uvc_start_streaming() has begun delivering frames over the
+ * VideoStreaming interface, libuvc no longer needs the VideoControl
+ * interface in steady state. Releasing VC here lets the kernel `uvcvideo`
+ * driver re-bind to it, which restores v4l2 control IOCTLs (pan/tilt/zoom,
+ * exposure, focus, brightness, etc.) while video streaming continues over
+ * libusb. Pair with uvc_reclaim_ctrl_interface() before uvc_stop_streaming()
+ * / uvc_close() to put libuvc back in its expected state for clean shutdown.
+ *
+ * @param devh UVC device handle
+ */
+uvc_error_t uvc_release_ctrl_interface(uvc_device_handle_t *devh) {
+  UVC_ENTER();
+
+  if (!devh || !devh->info) {
+    UVC_EXIT(UVC_ERROR_INVALID_PARAM);
+    return UVC_ERROR_INVALID_PARAM;
+  }
+
+  int vc_intf = devh->info->ctrl_if.bInterfaceNumber;
+
+  /* Stop the status interrupt transfer first — it runs on a VC endpoint
+   * and would error out (and potentially resubmit) once VC is released. */
+  if (devh->status_xfer) {
+    devh->status_xfer_stopped = 1;
+    libusb_cancel_transfer(devh->status_xfer);
+    /* Give the libusb handler thread a brief window to dispatch the
+     * cancellation callback before we yank the interface. */
+    for (int i = 0; i < 100; i++) {
+      struct timespec ts = { 0, 1000000 }; /* 1ms */
+      nanosleep(&ts, NULL);
+    }
+  }
+
+  uvc_error_t ret = uvc_release_if(devh, vc_intf);
+  UVC_EXIT(ret);
+  return ret;
+}
+
+/** @brief Re-claim the VideoControl interface released by uvc_release_ctrl_interface().
+ * @ingroup device
+ *
+ * Detaches the kernel `uvcvideo` driver again, re-claims VC via libusb,
+ * and restarts the status interrupt transfer. Call before uvc_stop_streaming()
+ * / uvc_close() so libuvc's interface bookkeeping matches its expectations.
+ *
+ * @param devh UVC device handle
+ */
+uvc_error_t uvc_reclaim_ctrl_interface(uvc_device_handle_t *devh) {
+  UVC_ENTER();
+
+  if (!devh || !devh->info) {
+    UVC_EXIT(UVC_ERROR_INVALID_PARAM);
+    return UVC_ERROR_INVALID_PARAM;
+  }
+
+  int vc_intf = devh->info->ctrl_if.bInterfaceNumber;
+
+  uvc_error_t ret = uvc_claim_if(devh, vc_intf);
+  if (ret != UVC_SUCCESS) {
+    UVC_EXIT(ret);
+    return ret;
+  }
+
+  if (devh->status_xfer) {
+    devh->status_xfer_stopped = 0;
+    int sret = libusb_submit_transfer(devh->status_xfer);
+    if (sret) {
+      UVC_DEBUG("failed to resubmit status xfer: %d", sret);
+    }
+  }
+
+  UVC_EXIT(UVC_SUCCESS);
+  return UVC_SUCCESS;
+}
+
 /** @internal
  * Find a device's VideoControl interface and process its descriptor
  * @ingroup device
@@ -1924,6 +2003,12 @@ void LIBUSB_CALL _uvc_status_callback(struct libusb_transfer *transfer) {
   case LIBUSB_TRANSFER_OVERFLOW:
     UVC_DEBUG("retrying transfer, status = %d", transfer->status);
     break;
+  }
+
+  if (devh->status_xfer_stopped) {
+    UVC_DEBUG("status xfer stopped, not resubmitting");
+    UVC_EXIT_VOID();
+    return;
   }
 
 #ifdef UVC_DEBUGGING

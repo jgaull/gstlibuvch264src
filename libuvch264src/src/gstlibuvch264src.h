@@ -46,6 +46,12 @@ struct _GstLibuvcH264Src {
   unsigned char vps[SPSPPSBUFSZ];
   unsigned char sps[SPSPPSBUFSZ];
   unsigned char pps[SPSPPSBUFSZ];
+  /** If TRUE, release the UVC VideoControl interface after stream start
+   * so the kernel uvcvideo driver re-binds and v4l2 controls (PTZ, focus,
+   * exposure, etc.) work concurrently with streaming. */
+  gboolean release_vc;
+  /** Tracks whether we actually released VC, so stop() knows to reclaim. */
+  gboolean vc_released;
 };
 
 G_END_DECLS

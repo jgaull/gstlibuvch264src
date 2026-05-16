@@ -291,6 +291,12 @@ struct uvc_device_handle {
   /** Whether the camera is an iSight that sends one header per frame */
   uint8_t is_isight;
   uint32_t claimed;
+  /** Set non-zero to stop _uvc_status_callback from resubmitting the
+   * status interrupt transfer. Used by uvc_release_ctrl_interface() so
+   * the VideoControl interface can be released to the kernel uvcvideo
+   * driver mid-stream (enabling v4l2 controls / PTZ while VideoStreaming
+   * continues over libusb). */
+  volatile int status_xfer_stopped;
 };
 
 /** Context within which we communicate with devices */

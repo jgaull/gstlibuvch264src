@@ -19,6 +19,7 @@ typedef enum {
 enum {
   PROP_0,
   PROP_INDEX,
+  PROP_RELEASE_VC,
   PROP_LAST
 };
 
@@ -69,6 +70,14 @@ static void gst_libuvc_h264_src_class_init(GstLibuvcH264SrcClass *klass) {
   g_object_class_install_property(gobject_class, PROP_INDEX,
     g_param_spec_string("index", "Index", "Device location, e.g., '0'",
                         DEFAULT_DEVICE_INDEX, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+
+  g_object_class_install_property(gobject_class, PROP_RELEASE_VC,
+    g_param_spec_boolean("release-vc", "Release VideoControl interface",
+                         "Release the UVC VideoControl interface back to the kernel "
+                         "after stream start so v4l2 controls (PTZ, focus, exposure) "
+                         "work concurrently with streaming. Set FALSE to keep the "
+                         "original behavior of holding VC for the full stream.",
+                         TRUE, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
   gst_element_class_set_static_metadata(element_class,
     "UVC H.264 / H.265 Video Source", "Source/Video",
@@ -263,6 +272,8 @@ static void gst_libuvc_h264_src_init(GstLibuvcH264Src *self) {
   self->clock = NULL;
   self->frame_queue = g_async_queue_new();
   self->streaming = FALSE;
+  self->release_vc = TRUE;
+  self->vc_released = FALSE;
   self->base_time = G_MAXUINT64;
   self->prev_pts = G_MAXUINT64;
 
@@ -413,6 +424,9 @@ static void gst_libuvc_h264_src_set_property(GObject *object, guint prop_id,
       g_free(self->index);
       self->index = g_value_dup_string(value);
       break;
+    case PROP_RELEASE_VC:
+      self->release_vc = g_value_get_boolean(value);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
       break;
@@ -426,6 +440,9 @@ static void gst_libuvc_h264_src_get_property(GObject *object, guint prop_id,
   switch (prop_id) {
     case PROP_INDEX:
       g_value_set_string(value, self->index);
+      break;
+    case PROP_RELEASE_VC:
+      g_value_set_boolean(value, self->release_vc);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
@@ -505,6 +522,10 @@ static gboolean gst_libuvc_h264_src_stop(GstBaseSrc *src) {
   GstLibuvcH264Src *self = GST_LIBUVC_H264_SRC(src);
 
   if (self->streaming) {
+    if (self->vc_released) {
+      uvc_reclaim_ctrl_interface(self->uvc_devh);
+      self->vc_released = FALSE;
+    }
     uvc_stop_streaming(self->uvc_devh);
     self->streaming = FALSE;
   }
@@ -728,6 +749,22 @@ static GstFlowReturn gst_libuvc_h264_src_create(GstPushSrc *src, GstBuffer **buf
       GST_ERROR_OBJECT(self, "Unable to start streaming: %s", uvc_strerror(res));
       return GST_FLOW_ERROR;
     }
+
+    // Hand the VideoControl interface back to the kernel uvcvideo driver so
+    // v4l2 controls (pan/tilt/zoom/exposure/focus) work concurrently with
+    // streaming. VideoStreaming stays held by libusb for frame delivery.
+    if (self->release_vc) {
+      uvc_error_t vc_res = uvc_release_ctrl_interface(self->uvc_devh);
+      if (vc_res == UVC_SUCCESS) {
+        self->vc_released = TRUE;
+        GST_INFO_OBJECT(self, "Released VideoControl interface to kernel; "
+                              "v4l2 controls available during streaming");
+      } else {
+        GST_WARNING_OBJECT(self, "Failed to release VideoControl interface (%s); "
+                                 "v4l2 controls will not work during streaming",
+                                 uvc_strerror(vc_res));
+      }
+    }
   }
 
   // Retrieve a buffer from the queue
@@ -745,6 +782,10 @@ static void gst_libuvc_h264_src_finalize(GObject *object) {
 
     // Ensure streaming is stopped
     if (self->streaming) {
+        if (self->vc_released) {
+            uvc_reclaim_ctrl_interface(self->uvc_devh);
+            self->vc_released = FALSE;
+        }
         uvc_stop_streaming(self->uvc_devh);
         self->streaming = FALSE;
     }
