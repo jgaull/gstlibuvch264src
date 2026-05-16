@@ -1043,16 +1043,28 @@ uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
   return ret;
 }
 
-/** @brief Release the VideoControl interface back to the kernel mid-stream.
+/** @brief Hand the VideoControl interface back to the kernel uvcvideo driver
+ * so v4l2 controls (PTZ, focus, exposure, etc.) work concurrently with streaming.
  * @ingroup device
  *
- * After uvc_start_streaming() has begun delivering frames over the
- * VideoStreaming interface, libuvc no longer needs the VideoControl
- * interface in steady state. Releasing VC here lets the kernel `uvcvideo`
- * driver re-bind to it, which restores v4l2 control IOCTLs (pan/tilt/zoom,
- * exposure, focus, brightness, etc.) while video streaming continues over
- * libusb. Pair with uvc_reclaim_ctrl_interface() before uvc_stop_streaming()
- * / uvc_close() to put libuvc back in its expected state for clean shutdown.
+ * Call AFTER uvc_get_stream_ctrl_format_size() (which claims VS and commits a
+ * streaming format) but BEFORE uvc_start_streaming(). Sequence executed:
+ *
+ *   1. Stop the status interrupt transfer (runs on a VC endpoint).
+ *   2. Release every VideoStreaming interface back to the kernel WITHOUT
+ *      attaching a kernel driver — leaves them temporarily unbound.
+ *   3. Release VC and attach the uvcvideo kernel driver. uvcvideo's probe
+ *      walks the device descriptor, finds VS unbound, claims it as a sibling,
+ *      and registers /dev/videoN. After this step uvcvideo owns BOTH
+ *      interfaces and the v4l2 device is live.
+ *   4. Wait briefly for uvcvideo's probe callback to complete.
+ *   5. Re-claim VS via libusb so uvc_start_streaming() can drive iso/bulk
+ *      transfers. This detaches uvcvideo's hold on VS but the kernel keeps
+ *      the already-registered /dev/videoN node alive; v4l2 control IOCTLs
+ *      route through VC (still held by uvcvideo) and therefore keep working.
+ *
+ * Pair with uvc_reclaim_ctrl_interface() before uvc_stop_streaming() /
+ * uvc_close() so libuvc's interface bookkeeping matches its expectations.
  *
  * @param devh UVC device handle
  */
@@ -1066,30 +1078,72 @@ uvc_error_t uvc_release_ctrl_interface(uvc_device_handle_t *devh) {
 
   int vc_intf = devh->info->ctrl_if.bInterfaceNumber;
 
-  /* Stop the status interrupt transfer first — it runs on a VC endpoint
-   * and would error out (and potentially resubmit) once VC is released. */
+  /* 1. Stop the status interrupt transfer — runs on a VC endpoint and would
+   * error out (and potentially resubmit) once VC is released. */
   if (devh->status_xfer) {
     devh->status_xfer_stopped = 1;
     libusb_cancel_transfer(devh->status_xfer);
-    /* Give the libusb handler thread a brief window to dispatch the
-     * cancellation callback before we yank the interface. */
     for (int i = 0; i < 100; i++) {
       struct timespec ts = { 0, 1000000 }; /* 1ms */
       nanosleep(&ts, NULL);
     }
   }
 
+  /* 2. Release every VS interface back to the kernel WITHOUT auto-attaching
+   * the kernel driver. uvcvideo registers only for VC (subclass 0x01) at the
+   * USB driver layer, so it won't auto-probe VS on its own — but when its
+   * VC probe runs (step 3) it walks the device descriptor and claims VS
+   * itself as a sibling. We have to leave VS unbound for that claim to win. */
+  uvc_streaming_interface_t *stream_if;
+  DL_FOREACH(devh->info->stream_ifs, stream_if) {
+    int vs = stream_if->bInterfaceNumber;
+    if (devh->claimed & (1 << vs)) {
+      libusb_set_interface_alt_setting(devh->usb_devh, vs, 0);
+      libusb_release_interface(devh->usb_devh, vs);
+      devh->claimed &= ~(1 << vs);
+    }
+  }
+
+  /* 3. Release VC and attach the uvcvideo kernel driver. This triggers the
+   * uvcvideo probe, which claims VS and registers /dev/videoN. */
   uvc_error_t ret = uvc_release_if(devh, vc_intf);
+  if (ret != UVC_SUCCESS) {
+    UVC_DEBUG("VC release failed: %d", ret);
+    /* Fall through to re-claim VS so streaming can still proceed. */
+  }
+
+  /* 4. Give uvcvideo's probe a moment to register the v4l2 device. */
+  for (int i = 0; i < 300; i++) {
+    struct timespec ts = { 0, 1000000 }; /* 1ms */
+    nanosleep(&ts, NULL);
+  }
+
+  /* 5. Re-claim every VS interface for our iso/bulk streaming. uvcvideo's
+   * already-registered /dev/videoN node survives the detach (verified via
+   * the spike — control IOCTLs route through VC which uvcvideo still holds). */
+  DL_FOREACH(devh->info->stream_ifs, stream_if) {
+    int vs = stream_if->bInterfaceNumber;
+    uvc_error_t cret = uvc_claim_if(devh, vs);
+    if (cret != UVC_SUCCESS) {
+      UVC_DEBUG("VS re-claim failed: %d", cret);
+      ret = cret;
+    }
+  }
+
   UVC_EXIT(ret);
   return ret;
 }
 
-/** @brief Re-claim the VideoControl interface released by uvc_release_ctrl_interface().
+/** @brief Re-claim the VideoControl interface for clean shutdown.
  * @ingroup device
  *
- * Detaches the kernel `uvcvideo` driver again, re-claims VC via libusb,
- * and restarts the status interrupt transfer. Call before uvc_stop_streaming()
- * / uvc_close() so libuvc's interface bookkeeping matches its expectations.
+ * Detaches the kernel uvcvideo driver from VC and re-claims it via libusb so
+ * libuvc's interface bookkeeping matches the state uvc_stop_streaming() /
+ * uvc_close() expect.
+ *
+ * Note: we deliberately do NOT restart the status interrupt transfer here.
+ * Reclaim is called just before stream stop / device close, so the status
+ * thread would be torn down immediately anyway.
  *
  * @param devh UVC device handle
  */
@@ -1102,23 +1156,10 @@ uvc_error_t uvc_reclaim_ctrl_interface(uvc_device_handle_t *devh) {
   }
 
   int vc_intf = devh->info->ctrl_if.bInterfaceNumber;
-
   uvc_error_t ret = uvc_claim_if(devh, vc_intf);
-  if (ret != UVC_SUCCESS) {
-    UVC_EXIT(ret);
-    return ret;
-  }
 
-  if (devh->status_xfer) {
-    devh->status_xfer_stopped = 0;
-    int sret = libusb_submit_transfer(devh->status_xfer);
-    if (sret) {
-      UVC_DEBUG("failed to resubmit status xfer: %d", sret);
-    }
-  }
-
-  UVC_EXIT(UVC_SUCCESS);
-  return UVC_SUCCESS;
+  UVC_EXIT(ret);
+  return ret;
 }
 
 /** @internal

@@ -742,28 +742,31 @@ static GstFlowReturn gst_libuvc_h264_src_create(GstPushSrc *src, GstBuffer **buf
 
     self->streaming = TRUE;
 
+    // Hand the VideoControl interface back to the kernel uvcvideo driver so
+    // v4l2 controls (pan/tilt/zoom/exposure/focus) work concurrently with
+    // streaming. Must happen BEFORE uvc_start_streaming() — the release dance
+    // briefly releases and re-claims VS to let uvcvideo's probe register
+    // /dev/videoN, and you can't safely tear VS down while iso transfers are
+    // in flight.
+    if (self->release_vc) {
+      uvc_error_t vc_res = uvc_release_ctrl_interface(self->uvc_devh);
+      if (vc_res == UVC_SUCCESS) {
+        self->vc_released = TRUE;
+        GST_WARNING_OBJECT(self, "Released VideoControl interface to kernel; "
+                                 "v4l2 controls available during streaming");
+      } else {
+        GST_WARNING_OBJECT(self, "Failed to release VideoControl interface (%s); "
+                                 "v4l2 controls will not work during streaming",
+                                 uvc_strerror(vc_res));
+      }
+    }
+
     // Start streaming
     res = uvc_start_streaming(self->uvc_devh, &self->uvc_ctrl, frame_callback, self, 0);
     if (res < 0) {
       self->streaming = FALSE;
       GST_ERROR_OBJECT(self, "Unable to start streaming: %s", uvc_strerror(res));
       return GST_FLOW_ERROR;
-    }
-
-    // Hand the VideoControl interface back to the kernel uvcvideo driver so
-    // v4l2 controls (pan/tilt/zoom/exposure/focus) work concurrently with
-    // streaming. VideoStreaming stays held by libusb for frame delivery.
-    if (self->release_vc) {
-      uvc_error_t vc_res = uvc_release_ctrl_interface(self->uvc_devh);
-      if (vc_res == UVC_SUCCESS) {
-        self->vc_released = TRUE;
-        GST_INFO_OBJECT(self, "Released VideoControl interface to kernel; "
-                              "v4l2 controls available during streaming");
-      } else {
-        GST_WARNING_OBJECT(self, "Failed to release VideoControl interface (%s); "
-                                 "v4l2 controls will not work during streaming",
-                                 uvc_strerror(vc_res));
-      }
     }
   }
 
