@@ -1,4 +1,11 @@
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+#include <stdio.h>
 #include <libusb-1.0/libusb.h>
 #include "gstlibuvch264src.h"
 #include <gst/gst.h>
@@ -265,6 +272,9 @@ static void gst_libuvc_h264_src_init(GstLibuvcH264Src *self) {
   self->streaming = FALSE;
   self->base_time = G_MAXUINT64;
   self->prev_pts = G_MAXUINT64;
+  self->ptz_thread = NULL;
+  self->ptz_listen_fd = -1;
+  self->ptz_thread_stop = FALSE;
 
   // Initialization, not fixed
   gchar sps[] = { 0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x34, 0xAC, 0x4D, 0x00, 0xF0, 0x04, 0x4F, 0xCB, 0x35, 0x01, 0x01, 0x01, 0x40, 0x00, 0x00, 0xFA, 0x00, 0x00, 0x3A, 0x98, 0x03, 0xC7, 0x0C, 0xA8 };
@@ -456,6 +466,117 @@ static gboolean gst_libuvc_h264_set_clock(GstElement *element, GstClock *clock) 
   return GST_ELEMENT_CLASS(gst_libuvc_h264_src_parent_class)->set_clock(element, clock);
 }
 
+// --- PTZ control socket ---
+// One-shot request/response protocol over a Unix domain socket, so an
+// external process (bela-ptz) can read/set pan-tilt without needing the
+// kernel's v4l2 uvcvideo driver to also claim this device:
+//   "GET\n"              -> "OK <pan> <tilt>\n" | "ERR <msg>\n"
+//   "SET <pan> <tilt>\n" -> "OK\n"               | "ERR <msg>\n"
+// Each connection handles exactly one request then closes.
+
+static void ptz_handle_client(GstLibuvcH264Src *self, int client_fd) {
+  char buf[128];
+  ssize_t n = recv(client_fd, buf, sizeof(buf) - 1, 0);
+  if (n <= 0) {
+    close(client_fd);
+    return;
+  }
+  buf[n] = '\0';
+  char *newline = strchr(buf, '\n');
+  if (newline) *newline = '\0';
+
+  char reply[128];
+  int32_t pan, tilt;
+  uvc_error_t res;
+
+  if (strcmp(buf, "GET") == 0) {
+    res = uvc_get_pantilt_abs(self->uvc_devh, &pan, &tilt, UVC_GET_CUR);
+    if (res == UVC_SUCCESS) {
+      snprintf(reply, sizeof(reply), "OK %d %d\n", pan, tilt);
+    } else {
+      snprintf(reply, sizeof(reply), "ERR %s\n", uvc_strerror(res));
+    }
+  } else if (sscanf(buf, "SET %d %d", &pan, &tilt) == 2) {
+    res = uvc_set_pantilt_abs(self->uvc_devh, pan, tilt);
+    if (res == UVC_SUCCESS) {
+      snprintf(reply, sizeof(reply), "OK\n");
+    } else {
+      snprintf(reply, sizeof(reply), "ERR %s\n", uvc_strerror(res));
+    }
+  } else {
+    snprintf(reply, sizeof(reply), "ERR unknown command\n");
+  }
+
+  send(client_fd, reply, strlen(reply), 0);
+  close(client_fd);
+}
+
+static gpointer ptz_socket_thread_func(gpointer data) {
+  GstLibuvcH264Src *self = GST_LIBUVC_H264_SRC(data);
+
+  while (!self->ptz_thread_stop) {
+    struct pollfd pfd = { .fd = self->ptz_listen_fd, .events = POLLIN };
+    int ret = poll(&pfd, 1, 200 /* ms, so we notice ptz_thread_stop promptly */);
+    if (ret <= 0) continue;
+
+    int client_fd = accept(self->ptz_listen_fd, NULL, NULL);
+    if (client_fd < 0) continue;
+
+    ptz_handle_client(self, client_fd);
+  }
+
+  return NULL;
+}
+
+static gboolean ptz_socket_start(GstLibuvcH264Src *self) {
+  unlink(PTZ_SOCKET_PATH);
+
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) {
+    GST_WARNING_OBJECT(self, "PTZ socket: failed to create socket: %s", strerror(errno));
+    return FALSE;
+  }
+
+  struct sockaddr_un addr = { .sun_family = AF_UNIX };
+  strncpy(addr.sun_path, PTZ_SOCKET_PATH, sizeof(addr.sun_path) - 1);
+
+  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    GST_WARNING_OBJECT(self, "PTZ socket: failed to bind %s: %s", PTZ_SOCKET_PATH, strerror(errno));
+    close(fd);
+    return FALSE;
+  }
+  chmod(PTZ_SOCKET_PATH, 0666);
+
+  if (listen(fd, 4) < 0) {
+    GST_WARNING_OBJECT(self, "PTZ socket: failed to listen: %s", strerror(errno));
+    close(fd);
+    unlink(PTZ_SOCKET_PATH);
+    return FALSE;
+  }
+
+  self->ptz_listen_fd = fd;
+  self->ptz_thread_stop = FALSE;
+  self->ptz_thread = g_thread_new("ptz-socket", ptz_socket_thread_func, self);
+
+  GST_INFO_OBJECT(self, "PTZ control socket listening on %s", PTZ_SOCKET_PATH);
+  return TRUE;
+}
+
+static void ptz_socket_stop(GstLibuvcH264Src *self) {
+  // Join before touching the device handle further (e.g. uvc_close()) so we
+  // never run a control transfer against a handle that's being torn down.
+  if (self->ptz_thread) {
+    self->ptz_thread_stop = TRUE;
+    g_thread_join(self->ptz_thread);
+    self->ptz_thread = NULL;
+  }
+  if (self->ptz_listen_fd >= 0) {
+    close(self->ptz_listen_fd);
+    self->ptz_listen_fd = -1;
+    unlink(PTZ_SOCKET_PATH);
+  }
+}
+
 static gboolean gst_libuvc_h264_src_start(GstBaseSrc *src) {
   GstLibuvcH264Src *self = GST_LIBUVC_H264_SRC(src);
   uvc_error_t res;
@@ -498,11 +619,19 @@ static gboolean gst_libuvc_h264_src_start(GstBaseSrc *src) {
     return FALSE;
   }
 
+  // Non-fatal: streaming works without PTZ control, so a socket failure
+  // (e.g. stale file from an unclean shutdown) just disables PTZ, not video.
+  if (!ptz_socket_start(self)) {
+    GST_WARNING_OBJECT(self, "PTZ control socket unavailable; continuing without it");
+  }
+
   return TRUE;
 }
 
 static gboolean gst_libuvc_h264_src_stop(GstBaseSrc *src) {
   GstLibuvcH264Src *self = GST_LIBUVC_H264_SRC(src);
+
+  ptz_socket_stop(self);
 
   if (self->streaming) {
     uvc_stop_streaming(self->uvc_devh);
@@ -742,6 +871,10 @@ static GstFlowReturn gst_libuvc_h264_src_create(GstPushSrc *src, GstBuffer **buf
 
 static void gst_libuvc_h264_src_finalize(GObject *object) {
     GstLibuvcH264Src *self = GST_LIBUVC_H264_SRC(object);
+
+    // Ensure the PTZ socket thread isn't left running (idempotent if stop()
+    // already handled it)
+    ptz_socket_stop(self);
 
     // Ensure streaming is stopped
     if (self->streaming) {

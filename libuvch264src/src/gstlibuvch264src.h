@@ -16,6 +16,12 @@ G_DECLARE_FINAL_TYPE(GstLibuvcH264Src, gst_libuvc_h264_src, GST, LIBUVC_H264_SRC
 #define DJI_VENDOR_ID 0x2ca3
 #define DJI_PRODUCT_ID 0x0023
 
+// Local control socket: lets an external process (e.g. bela-ptz) read/set
+// the camera's pan/tilt over the same libusb control interface this element
+// already holds open, instead of needing the kernel's v4l2 uvcvideo driver
+// to also claim the device.
+#define PTZ_SOCKET_PATH "/tmp/belabox_ptz.sock"
+
 #define SPSPPSBUFSZ 1024
 
 #define MIN_FRAMES_CALC_INTERVAL 60
@@ -46,6 +52,12 @@ struct _GstLibuvcH264Src {
   unsigned char vps[SPSPPSBUFSZ];
   unsigned char sps[SPSPPSBUFSZ];
   unsigned char pps[SPSPPSBUFSZ];
+
+  /** PTZ control socket: services get/set pan-tilt requests from an
+   * external process over the libusb control interface we already hold. */
+  GThread *ptz_thread;
+  int ptz_listen_fd;
+  volatile gboolean ptz_thread_stop;
 };
 
 G_END_DECLS
